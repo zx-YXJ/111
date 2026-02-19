@@ -1,0 +1,469 @@
+import streamlit as st
+import os
+import datetime
+import requests
+import time
+import re
+import pandas as pd
+import streamlit.components.v1 as components
+from docx import Document
+from pptx import Presentation
+
+# ==========================================
+# 🧠 复利大脑 (v22.0 Pro+ 完美复刻版)
+# ==========================================
+st.set_page_config(page_title="复利大脑", layout="wide", page_icon="🧠")
+
+# --- 1. 基础设施 ---
+BASE_DIR = os.getcwd()
+DATA_DIR = os.path.join(BASE_DIR, "knowledge_base")
+MEMORY_PATH = os.path.join(BASE_DIR, "my_memory_vault")
+for p in [DATA_DIR, MEMORY_PATH]: 
+    if not os.path.exists(p): os.makedirs(p)
+
+def safe_filename(filename):
+    filename = os.path.basename(filename)
+    filename = re.sub(r'[<>:"/\\|?*]', '', filename)
+    return filename
+
+# --- 2. 核心逻辑 (保持优化后的高性能) ---
+def ask_llm(query, context_text=None):
+    api_key = st.session_state.get("api_key", "")
+    provider = st.session_state.get("llm_provider", "DeepSeek")
+    model = st.session_state.get("llm_model", "deepseek-chat")
+    
+    if not api_key: 
+        return f"⚠️ 请在侧边栏配置 {provider} 的 API Key"
+    
+    if provider == "DeepSeek":
+        url = "https://api.deepseek.com/chat/completions"
+    elif provider == "通义千问 (Qwen)":
+        url =sk-ede860e0aa644f608d582a9f72fcdbe7
+    
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+    
+    # 动态构建提示词
+    if context_text:
+        # 截断过长的上下文
+        safe_context = context_text[:12000] 
+        system_prompt = f"""
+        你是一个专业的文档分析助手。用户正在阅读一份文件，请你严格基于下面的【文件内容】回答用户的追问。
+        
+        【文件内容摘要】：
+        {safe_context}
+        """
+    else:
+        system_prompt = "你是一个全能的AI助手，请根据你的通用知识回答用户。"
+
+    try:
+        response = requests.post(url, headers=headers, json={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": query}
+            ],
+            "stream": False
+        }, timeout=60)
+        
+        if response.status_code == 200:
+            return response.json()['choices'][0]['message']['content']
+        else:
+            error_msg = "API请求失败"
+            try:
+                error_data = response.json()
+                if 'error' in error_data:
+                    error_msg = f"API错误: {error_data['error'].get('message', '未知错误')}"
+            except:
+                pass
+            return error_msg
+    except requests.exceptions.Timeout:
+        return "⚠️ 请求超时，请稍后重试"
+    except requests.exceptions.ConnectionError:
+        return "⚠️ 网络连接失败"
+    except Exception as e:
+        return f"系统错误: {str(e)}"
+
+@st.cache_resource
+def get_brain_db():
+    try:
+        import chromadb
+        from chromadb.utils import embedding_functions
+        client = chromadb.PersistentClient(path=MEMORY_PATH)
+        ef = embedding_functions.SentenceTransformerEmbeddingFunction(
+            model_name="paraphrase-multilingual-MiniLM-L12-v2", device="cpu"
+        )
+        return client.get_or_create_collection(name="brain_memory", embedding_function=ef)
+    except ImportError:
+        st.error("❌ 缺少chromadb库，请安装: pip install chromadb")
+        return None
+    except Exception as e:
+        st.error(f"❌ 数据库连接失败: {e}")
+        return None
+
+def delete_docs_by_source(db, source):
+    if not db: 
+        return
+    try:
+        existing = db.get(where={"source": source})
+        if existing and 'ids' in existing and existing['ids']:
+            db.delete(ids=existing['ids'])
+    except Exception as e:
+        st.error(f"删除文档失败: {e}")
+
+# 优化后的正则匹配
+def find_liquid_match(full_text, snippet):
+    if not snippet or len(snippet) < 3: return None
+    if snippet in full_text: return snippet
+    try:
+        pattern = r"\s*".join([re.escape(p) for p in snippet.split()])
+        match = re.search(pattern, full_text)
+        return match.group(0) if match else None
+    except: pass
+    if len(snippet) > 20:
+        head = snippet[:20]
+        if head in full_text: return head
+    return None
+
+# 优化后的切片
+def smart_split_text(text, max_chunk_size=300):
+    lines = text.splitlines(keepends=True)
+    final_chunks = []
+    current_chunk = []
+    current_len = 0
+    
+    for line in lines:
+        line_len = len(line)
+        if line_len > max_chunk_size:
+            sub = re.split(r'([。！？.!?])', line)
+            temp = ""
+            for s in sub:
+                if len(temp) + len(s) < max_chunk_size: temp += s
+                else:
+                    if temp: final_chunks.append(temp)
+                    temp = s
+            if temp:
+                if current_len + len(temp) < max_chunk_size:
+                    current_chunk.append(temp); current_len += len(temp)
+                else:
+                    if current_chunk: final_chunks.append("".join(current_chunk))
+                    current_chunk = [temp]; current_len = len(temp)
+        else:
+            if current_len + line_len < max_chunk_size:
+                current_chunk.append(line); current_len += line_len
+            else:
+                if current_chunk: final_chunks.append("".join(current_chunk))
+                current_chunk = [line]; current_len = line_len
+    if current_chunk: final_chunks.append("".join(current_chunk))
+    return final_chunks
+
+# 优化后的解析器 (新增 PDF 支持)
+def extract_text(uploaded_file):
+    filename = uploaded_file.name
+    parts = filename.rsplit('.', 1)
+    ext = parts[-1].lower() if len(parts) > 1 else ''
+    
+    try:
+        if ext in ['txt', 'md']: 
+            return uploaded_file.getvalue().decode("utf-8")
+        elif ext == 'pdf':
+            import PyPDF2
+            pdf_reader = PyPDF2.PdfReader(uploaded_file)
+            text = []
+            for page in pdf_reader.pages:
+                extracted = page.extract_text()
+                if extracted:
+                    text.append(extracted)
+            return "\n".join(text)
+        elif ext == 'docx':
+            doc = Document(uploaded_file)
+            txt = [p.text for p in doc.paragraphs if p.text.strip()]
+            tbl = [" | ".join([c.text.strip() for c in r.cells if c.text.strip()]) for t in doc.tables for r in t.rows]
+            return "\n".join(txt + ["\n--- 表格数据 ---"] + tbl)
+        elif ext in ['xlsx', 'xls']:
+            return pd.read_excel(uploaded_file).to_string()
+        elif ext == 'pptx':
+            prs = Presentation(uploaded_file)
+            return "\n".join([s.text for sl in prs.slides for s in sl.shapes if hasattr(s, "text")])
+        else:
+            return f"不支持的文件格式: {ext}"
+    except ImportError as e:
+        if ext == 'pdf': return "请安装 PyPDF2 以读取 PDF 文件: pip install PyPDF2"
+        return f"导入错误: {str(e)}"
+    except Exception as e: 
+        return f"解析错误: {str(e)}"
+
+# 初始化状态
+default_states = {
+    "current_page": "chat",
+    "selected_file": None,
+    "highlight_text": None,
+    "doc_chat_history": [],
+    "edit_mode": False,
+    "messages": [],
+    "llm_provider": "DeepSeek",
+    "llm_model": "deepseek-chat",
+    "api_key": ""
+}
+
+for key, default_value in default_states.items():
+    if key not in st.session_state:
+        st.session_state[key] = default_value
+
+# ==========================================
+# 🎨 侧边栏
+# ==========================================
+with st.sidebar:
+    st.title("🧠 复利大脑 v22.0 Pro+")
+    
+    # --- 新增：模型与 API 配置区 ---
+    with st.expander("⚙️ 模型配置", expanded=False):
+        provider_options = ["DeepSeek", "通义千问 (Qwen)"]
+        current_provider_idx = provider_options.index(st.session_state.llm_provider) if st.session_state.llm_provider in provider_options else 0
+        
+        llm_provider = st.selectbox("选择模型提供商", provider_options, index=current_provider_idx)
+        st.session_state.llm_provider = llm_provider
+        
+        if llm_provider == "DeepSeek":
+            default_key = os.environ.get("DEEPSEEK_API_KEY", "")
+            model_options = ["deepseek-chat", "deepseek-reasoner"]
+        else:
+            # 阿里云百炼 (DashScope) 的 API Key
+            default_key = os.environ.get("DASHSCOPE_API_KEY", "")
+            model_options = ["qwen-plus", "qwen-max", "qwen-turbo", "qwen-long"]
+            
+        current_model_idx = model_options.index(st.session_state.llm_model) if st.session_state.llm_model in model_options else 0
+        st.session_state.llm_model = st.selectbox("选择模型", model_options, index=current_model_idx)
+        
+        # 优先使用用户在界面输入的 key，否则使用环境变量
+        input_key = st.text_input("API Key (为空则读环境变量)", value=st.session_state.api_key if st.session_state.api_key else default_key, type="password")
+        st.session_state.api_key = input_key if input_key else default_key
+
+    c1, c2, c3 = st.columns(3)
+    with c1: 
+        if st.button("💬 对话", use_container_width=True): st.session_state.current_page = "chat"; st.rerun()
+    with c2: 
+        if st.button("🔍 搜索", use_container_width=True): st.session_state.current_page = "search"; st.rerun()
+    with c3: 
+        if st.button("📥 导入", use_container_width=True): st.session_state.current_page = "import"; st.rerun()
+
+    st.divider()
+    
+    if st.session_state.current_page == "read" and st.session_state.selected_file:
+        st.info(f"📂 研读：{st.session_state.selected_file}")
+        with st.expander("🤖 伴读助手", expanded=True):
+            user_q = st.text_input("追问...", key="dq")
+            if user_q:
+                path = os.path.join(DATA_DIR, st.session_state.selected_file)
+                if os.path.exists(path):
+                    with open(path, 'r', encoding='utf-8') as f: content = f.read()
+                    with st.spinner("AI 思考中..."):
+                        ans = ask_llm(user_q, content)
+                        st.session_state.doc_chat_history.insert(0, {"q": user_q, "a": ans, "time": datetime.datetime.now().strftime("%H:%M")})
+                        if len(st.session_state.doc_chat_history) > 50:
+                            st.session_state.doc_chat_history = st.session_state.doc_chat_history[:50]
+            
+            for i, item in enumerate(st.session_state.doc_chat_history[:3]):
+                st.caption(f"🕒 {item['time']}")
+                st.markdown(f"**Q:** {item['q']}\n\n**A:** {item['a']}")
+                if st.button("💾 存入文档", key=f"s_{i}"):
+                    path = os.path.join(DATA_DIR, st.session_state.selected_file)
+                    qa_content = f"\n\n---\n### 🗣️ 追问 ({item['time']})\n**Q:** {item['q']}\n**A:** {item['a']}\n"
+                    with open(path, "a", encoding="utf-8") as f:
+                        f.write(qa_content)
+                    db = get_brain_db()
+                    if db:
+                        db.add(documents=[qa_content], metadatas=[{"source": st.session_state.selected_file, "chunk_id": f"qa_{int(time.time())}"}], ids=[f"{st.session_state.selected_file}_qa_{int(time.time())}"])
+                    st.toast("✅ 已写入！"); st.rerun()
+                st.divider()
+            if st.button("🗑️ 清空记录"): st.session_state.doc_chat_history = []; st.rerun()
+
+    st.markdown("### 📚 目录")
+    files = []
+    if os.path.exists(DATA_DIR):
+        files = sorted([f for f in os.listdir(DATA_DIR) if f.lower().endswith('.md')])
+        for f in files:
+            if st.button(f"📄 {os.path.splitext(f)[0]}", key=f"nav_{f}", use_container_width=True):
+                st.session_state.current_page = "read"
+                st.session_state.selected_file = f
+                st.session_state.highlight_text = None
+                st.session_state.edit_mode = False
+                st.rerun()
+    
+    st.divider()
+    if st.button("🔄 重建索引"):
+        db = get_brain_db()
+        if not db:
+            st.error("❌ 数据库连接失败")
+        elif not files:
+            st.error("❌ 没有找到 .md 文件")
+        else:
+            try:
+                existing_data = db.get()
+                if existing_data and 'ids' in existing_data and existing_data['ids']:
+                    db.delete(ids=existing_data['ids'])
+                bar = st.progress(0)
+                for i, f in enumerate(files):
+                    with open(os.path.join(DATA_DIR, f), "r", encoding="utf-8") as file:
+                        chunks = smart_split_text(file.read())
+                        for idx, c in enumerate(chunks): db.add(documents=[c], metadatas=[{"source": f, "chunk_id": idx}], ids=[f"{f}_{idx}"])
+                    bar.progress((i+1)/len(files))
+                st.success(f"✅ 索引完成！共处理 {len(files)} 个文件，{db.count()} 个片段")
+            except Exception as e:
+                st.error(f"❌ 索引失败: {e}")
+
+# ==========================================
+# 📥 导入模式
+# ==========================================
+if st.session_state.current_page == "import":
+    st.subheader("📥 导入文档")
+    u = st.file_uploader("支持 pdf, docx, pptx, xlsx, md, txt", type=['pdf','docx','xlsx','pptx','md','txt'])
+    if u and st.button("开始解析"):
+        txt = extract_text(u)
+        if len(txt) > 10 and not txt.startswith("解析错误") and not txt.startswith("不支持"):
+            name = f"{safe_filename(os.path.splitext(u.name)[0])}.md"
+            with open(os.path.join(DATA_DIR, name), "w", encoding="utf-8") as f: f.write(txt)
+            db = get_brain_db()
+            if db:
+                chunks = smart_split_text(txt)
+                for i, c in enumerate(chunks): db.add(documents=[c], metadatas=[{"source": name, "chunk_id": i}], ids=[f"{name}_{i}"])
+            st.success(f"✅ 已保存：《{name}》"); st.rerun()
+        else: 
+            st.error(f"内容为空或解析失败: {txt[:100]}")
+
+# ==========================================
+# 📖 阅读与编辑模式
+# ==========================================
+elif st.session_state.current_page == "read" and st.session_state.selected_file:
+    path = os.path.join(DATA_DIR, st.session_state.selected_file)
+    if os.path.exists(path):
+        c1, c2, c3 = st.columns([3, 1, 1])
+        with c1: st.markdown(f"## 📖 {os.path.splitext(st.session_state.selected_file)[0]}")
+        with c2: 
+            is_edit = st.toggle("✏️ 编辑模式", value=st.session_state.edit_mode)
+            if is_edit != st.session_state.edit_mode: st.session_state.edit_mode = is_edit; st.rerun()
+        with c3:
+            if st.button("🗑️ 删除"):
+                db = get_brain_db()
+                if db: delete_docs_by_source(db, st.session_state.selected_file)
+                os.remove(path); st.session_state.current_page = "chat"; st.rerun()
+
+        with open(path, 'r', encoding='utf-8') as f: content = f.read()
+
+        if st.session_state.edit_mode:
+            new_c = st.text_area("编辑器", value=content, height=600)
+            if st.button("💾 保存修改"):
+                with open(path, "w", encoding="utf-8") as f: f.write(new_c)
+                db = get_brain_db()
+                if db:
+                    delete_docs_by_source(db, st.session_state.selected_file)
+                    chunks = smart_split_text(new_c)
+                    for i, c in enumerate(chunks): db.add(documents=[c], metadatas=[{"source": st.session_state.selected_file, "chunk_id": i}], ids=[f"{st.session_state.selected_file}_{i}"])
+                st.success("已保存！"); st.rerun()
+        else:
+            target = st.session_state.highlight_text
+            actual = find_liquid_match(content, target)
+            if actual:
+                hl = f"<span id='target-marker' style='background:#ffeb3b; color:black; padding:4px; border:2px solid red; border-radius:4px;'>{actual}</span>"
+                st.markdown(content.replace(actual, hl, 1), unsafe_allow_html=True)
+                components.html("""<script>setTimeout(function(){try{var el=window.parent.document.getElementById('target-marker');if(el){el.scrollIntoView({behavior:'smooth',block:'center'});}}catch(e){}},500);</script>""", height=0)
+            else:
+                st.markdown(content)
+                if target: st.toast("⚠️ 定位微调中")
+    else: st.error("文件不存在")
+
+# ==========================================
+# 🔍 搜索模式
+# ==========================================
+elif st.session_state.current_page == "search":
+    st.subheader("🔎 混合搜索")
+    q = st.text_input("关键词...")
+    if q:
+        db = get_brain_db()
+        if db:
+            if db.count() == 0:
+                st.warning("⚠️ 数据库为空，请先在侧边栏点击「重建索引」")
+            else:
+                res = db.query(query_texts=[q], n_results=10)
+                seen_ids = set()
+                for i, doc in enumerate(res['documents'][0]):
+                    doc_id = res['ids'][0][i]
+                    src = res['metadatas'][0][i]['source']
+                    if not os.path.exists(os.path.join(DATA_DIR, src)): continue
+                    if doc_id in seen_ids: continue
+                    seen_ids.add(doc_id)
+                    with st.container():
+                        st.caption(f"来自：《{os.path.splitext(src)[0]}》")
+                        st.markdown(f"<div style='background:#f0f4f8; padding:10px; border-radius:5px; border-left:4px solid #2196f3; color:black;'>{doc}</div>", unsafe_allow_html=True)
+                        if st.button(f"👉 完整阅读", key=f"go_{i}"):
+                            st.session_state.current_page = "read"
+                            st.session_state.selected_file = src
+                            st.session_state.highlight_text = doc
+                            st.session_state.edit_mode = False
+                            st.rerun()
+                        st.divider()
+
+# ==========================================
+# 💬 对话模式 
+# ==========================================
+elif st.session_state.current_page == "chat":
+    st.subheader("🤖 对话面板")
+    
+    # 1. 功能开关区
+    c1, c2 = st.columns([1, 4])
+    with c1: 
+        use_brain = st.toggle("🧠 挂载大脑", value=True) 
+    with c2: 
+        st.caption("✅ 严谨模式 (基于本地库)" if use_brain else "☁️ 闲聊模式 (纯 DeepSeek)")
+
+    # 2. 消息展示
+    for m in st.session_state.messages:
+        with st.chat_message(m["role"]): st.markdown(m["content"])
+
+    # 3. 输入处理
+    if p := st.chat_input("输入..."):
+        st.session_state.messages.append({"role": "user", "content": p})
+        with st.chat_message("user"): st.markdown(p)
+
+        ctx = ""
+        # 条件判断，只有打开开关才去搜库
+        if use_brain:
+            db = get_brain_db()
+            if db:
+                res = db.query(query_texts=[p], n_results=3)
+                if res['documents']:
+                    ctx = "\n...\n".join(res['documents'][0])
+                    # 引用折叠框
+                    with st.expander("🔍 引用片段"): st.text(ctx)
+        
+        with st.chat_message("assistant"):
+            with st.spinner("思考中..."):
+                # 将开关状态传给AI
+                r = ask_llm(p, ctx if use_brain else None)
+                st.markdown(r)
+                st.session_state.messages.append({"role": "assistant", "content": r})
+
+    # 4. 对话存档功能
+    if len(st.session_state.messages) > 0:
+        st.divider()
+        c1, c2 = st.columns([3, 1])
+        with c1: fn = st.text_input("标题", placeholder="输入存档标题", label_visibility="collapsed")
+        with c2:
+            if st.button("立即存档", type="primary"):
+                if fn:
+                    safe_fn = safe_filename(fn)
+                    fc = f"# {safe_fn}\n\n{datetime.datetime.now()}\n\n"
+                    for m in st.session_state.messages:
+                        role = "我" if m["role"] == "user" else "AI"
+                        fc += f"**{role}**: {m['content']}\n\n"
+                    
+                    with open(os.path.join(DATA_DIR, f"{safe_fn}.md"), "w", encoding="utf-8") as f: f.write(fc)
+                    
+                    db = get_brain_db()
+                    if db:
+                        chunks = smart_split_text(fc)
+                        for i, c in enumerate(chunks):
+                            db.add(documents=[c], metadatas=[{"source": f"{safe_fn}.md", "chunk_id": i}], ids=[f"{safe_fn}_{i}"])
+                    st.toast("✅ 已存档！"); st.rerun()
